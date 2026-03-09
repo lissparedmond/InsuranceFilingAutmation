@@ -1,0 +1,67 @@
+{
+  "form_mappings": {
+    "claim_form": {
+      "url": "https://essentials.availity.com/static/public/onb/onboarding-ui-apps/availity-fr-ui/#/login",
+      "fields": {
+        "policy_number": {
+          "selector": "#policyNumber",
+          "type": "text",
+          "excel_column": "Policy Number",
+          "required": true
+        },
+        "claimant_name": {
+          "selector": "#claimantName",
+          "type": "text",
+          "excel_column": "Claimant Name",
+          "required": true
+        },
+        "email": {
+          "selector": "#email",
+          "type": "text",
+          "excel_column": "Email",
+          "required": true
+        },
+        "phone": {
+          "selector": "#phone",
+          "type": "text",
+          "excel_column": "Phone",
+          "required": false
+        },
+        "claim_type": {
+          "selector": "#claimType",
+          "type": "dropdown",
+          "excel_column": "Claim Type",
+          "required": true
+        },
+        "incident_date": {
+          "selector": "#incidentDate",
+          "type": "date",
+          "excel_column": "Incident Date",
+          "required": true
+        },
+        "description": {
+          "selector": "#description",
+          "type": "textarea",
+          "excel_column": "Description",
+          "required": true
+        },
+        "amount": {
+          "selector": "#amount",
+          "type": "number",
+          "excel_column": "Claim Amount",
+          "required": true
+        }
+      },
+      "submit_button": "#submitClaim",
+      "success_indicator": ".success-message"
+    }
+  },
+  "retry_settings": {
+    "max_retries": 3,
+    "retry_delay": 2000
+  },
+  "screenshot_settings": {
+    "capture_on_error": true,
+    "capture_on_success": false
+  }
+}

@@ -4,6 +4,7 @@ Login Test Script - Watch the browser login to Availity
 import asyncio
 import sys
 import os
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 import pandas as pd
@@ -17,6 +18,72 @@ from automation.browser_manager import BrowserManager
 # ============================================================================
 # HELPER FUNCTIONS FOR FORM SECTIONS
 # ============================================================================
+
+async def press_enter(frame_or_page):
+    """
+    Press Enter on the currently focused element.
+    Works for both Playwright Page and Frame objects.
+    Frame objects do not expose .keyboard — use JS dispatch instead.
+    """
+    try:
+        await frame_or_page.keyboard.press('Enter')
+    except AttributeError:
+        # form_frame is a Frame (iframe), not a Page — keyboard lives on Page only.
+        # Dispatch the KeyboardEvent directly on the active element via JS.
+        await frame_or_page.evaluate(
+            "() => {"
+            "  const el = document.activeElement;"
+            "  if (el) {"
+            "    el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', bubbles:true, cancelable:true}));"
+            "    el.dispatchEvent(new KeyboardEvent('keyup',  {key:'Enter', code:'Enter', bubbles:true, cancelable:true}));"
+            "  }"
+            "}"
+        )
+
+
+async def warn_screenshot_wait(message, frame_or_page, logger):
+    """
+    Log a warning, take a screenshot of the current browser state, then
+    pause and wait for the user to press [Enter] before automation continues.
+
+    Args:
+        message:       Warning text (already includes the ⚠️ prefix)
+        frame_or_page: Playwright Page or Frame — used to take the screenshot.
+                       Frames expose a .page property so both work transparently.
+        logger:        Logger instance
+    """
+    from datetime import datetime
+    from pathlib import Path
+
+    logger.warning(message)
+
+    # Resolve to a Page object regardless of whether we received a Frame
+    try:
+        page = frame_or_page.page if hasattr(frame_or_page, 'page') else frame_or_page
+        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+        date_folder = datetime.now().strftime('%Y-%m-%d')
+        screenshot_dir = Path('data/output/screenshots') / date_folder
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        screenshot_path = str(screenshot_dir / f"warning_{ts}.png")
+        await page.screenshot(path=screenshot_path, full_page=False)
+        logger.info(f"📸 Warning screenshot saved: {screenshot_path}")
+    except Exception as _sc_err:
+        logger.info(f"   (Could not take warning screenshot: {_sc_err})")
+
+    # Block until the user presses Enter (or Ctrl+C to abort)
+    sys.stdout.write(
+        f"\n{'='*60}\n"
+        f"⚠️  WARNING — review the screenshot before continuing.\n"
+        f"   Press [Enter] to continue  |  Ctrl+C to abort\n"
+        f"{'='*60}\n> "
+    )
+    sys.stdout.flush()
+    try:
+        await asyncio.get_event_loop().run_in_executor(None, sys.stdin.readline)
+    except KeyboardInterrupt:
+        logger.info("\n👋 Aborted by user after warning.")
+        os._exit(1)
+
 
 async def login_to_availity(browser_manager, url, username, password, logger):
     """
@@ -179,9 +246,14 @@ async def login_to_availity(browser_manager, url, username, password, logger):
         await browser_manager.screenshot('data/output/2fa_timeout.png')
         return None
     
-    # Wait for navigation after login
+    # Wait for navigation after login — use network-idle event for speed;
+    # fall back to a 3-second minimum so slow systems still have time to settle.
     logger.info("⏳ Waiting for login to complete...")
-    await asyncio.sleep(10)
+    try:
+        await page.wait_for_load_state('networkidle', timeout=30000)
+    except Exception:
+        pass
+    await asyncio.sleep(3)  # Minimum buffer for slow systems
     
     # Handle popups/modals that might appear after login
     logger.info("🔍 Checking for popups or modals...")
@@ -331,7 +403,7 @@ async def navigate_to_claims_and_encounters(page, browser_manager, logger):
                 await asyncio.sleep(0.5)
                 try:
                     # Use element handle click — more reliable than re-resolving by selector
-                    await element.click(timeout=5000)
+                    await element.click(timeout=15000)
                 except Exception as click_err:
                     logger.warning(f"   Standard click failed ({click_err}), falling back to JS click...")
                     # JS dispatch bypasses any intercepting overlay element
@@ -344,7 +416,7 @@ async def navigate_to_claims_and_encounters(page, browser_manager, logger):
             continue
     
     if not claims_menu_clicked:
-        logger.warning("⚠️  Could not find 'Claims & Payments' menu")
+        await warn_screenshot_wait("⚠️  Could not find 'Claims & Payments' menu", page, logger)
     
     # Step 2: Click on Claims & Encounters from dropdown
     logger.info("🔍 Looking for 'Claims & Encounters' link in dropdown...")
@@ -381,7 +453,7 @@ async def navigate_to_claims_and_encounters(page, browser_manager, logger):
                 await element.scroll_into_view_if_needed()
                 await asyncio.sleep(0.5)
                 try:
-                    await element.click(timeout=5000)
+                    await element.click(timeout=15000)
                 except Exception as click_err:
                     logger.warning(f"   Standard click failed ({click_err}), falling back to JS click...")
                     await page.evaluate('el => el.click()', element)
@@ -393,7 +465,7 @@ async def navigate_to_claims_and_encounters(page, browser_manager, logger):
             continue
     
     if not claims_clicked:
-        logger.warning("⚠️  Could not find 'Claims & Encounters' link")
+        await warn_screenshot_wait("⚠️  Could not find 'Claims & Encounters' link", page, logger)
         logger.info("📸 Taking screenshot to help locate the element...")
     
     # Wait for Claims & Encounters form to load completely
@@ -433,7 +505,7 @@ async def navigate_to_claims_and_encounters(page, browser_manager, logger):
                 continue
     
     if not form_found:
-        logger.warning("⚠️  Form section not found anywhere!")
+        await warn_screenshot_wait("⚠️  Form section not found anywhere!", page, logger)
         await browser_manager.screenshot('data/output/debug_no_form.png')
         logger.info("   Screenshot saved: data/output/debug_no_form.png")
         logger.info("   Waiting additional 5 seconds...")
@@ -564,37 +636,75 @@ async def fill_patient_information(form_frame, patient_data, browser_manager, lo
     try:
         dob = patient_data.get('Date of Birth')
         if pd.notna(dob):
-            # Format date as MM/DD/YYYY
+            # Format date as MM/DD/YYYY, handling Timestamp, datetime, or string
             if isinstance(dob, pd.Timestamp):
                 dob_formatted = dob.strftime('%m/%d/%Y')
+            elif hasattr(dob, 'strftime'):
+                dob_formatted = dob.strftime('%m/%d/%Y')
             else:
-                dob_formatted = str(dob)
+                # Parse string/unknown types to ensure correct format
+                dob_formatted = pd.to_datetime(str(dob)).strftime('%m/%d/%Y')
             
-            # Try multiple selectors
+            # Digits-only string for masked inputs (mask auto-inserts slashes)
+            dob_digits = dob_formatted.replace('/', '')  # MMDDYYYY
+            
+            logger.info(f"   📅 DOB formatted: {dob_formatted} → digits: {dob_digits}")
+
+            # Use the modern Locator API (wait_for_selector is deprecated).
+            # state='attached' waits for DOM presence without requiring visibility,
+            # which is necessary for MUI inputs inside overflow containers.
+            dob_locator = None
             dob_selectors = [
                 'input[name="patient.birthDate"]',
                 'input[name="patient.dateOfBirth"]',
-                'input[placeholder*="mm/dd/yyyy"]',
-                'label:has-text("Date of Birth") ~ input',
-                'label:has-text("Date of Birth") + * input'
+                'input[placeholder="mm/dd/yyyy"]',
+                'input[placeholder*="mm/dd"]',
+                'input[type="tel"][placeholder*="mm"]',
             ]
-            
-            dob_filled = False
-            for selector in dob_selectors:
+            for sel in dob_selectors:
                 try:
-                    dob_input = await form_frame.query_selector(selector)
-                    if dob_input:
-                        await dob_input.scroll_into_view_if_needed()
-                        await asyncio.sleep(0.3)
-                        await dob_input.click()
-                        await asyncio.sleep(0.2)
-                        await dob_input.fill(dob_formatted)
-                        logger.info(f"   ✅ Date of Birth: {dob_formatted}")
-                        dob_filled = True
-                        break
-                except Exception as e:
+                    loc = form_frame.locator(sel)
+                    await loc.wait_for(state='attached', timeout=5000)
+                    dob_locator = loc
+                    logger.info(f"   🔎 DOB field attached via locator: '{sel}'")
+                    break
+                except Exception:
                     continue
-            
+
+            # Fallback: walk every frame (SPA may have swapped iframes)
+            if dob_locator is None:
+                page = await browser_manager.get_page()
+                logger.info(f"   🔄 Scanning {len(page.frames)} frames for DOB input...")
+                for i, frame in enumerate(page.frames):
+                    if frame == form_frame:
+                        continue
+                    for sel in dob_selectors:
+                        try:
+                            loc = frame.locator(sel)
+                            await loc.wait_for(state='attached', timeout=2000)
+                            dob_locator = loc
+                            form_frame = frame
+                            logger.info(f"   🔎 DOB found in frame[{i}] via '{sel}'")
+                            break
+                        except Exception:
+                            continue
+                    if dob_locator is not None:
+                        break
+
+            dob_filled = False
+            if dob_locator is not None:
+                try:
+                    await dob_locator.scroll_into_view_if_needed()
+                    await asyncio.sleep(0.3)
+                    await dob_locator.click()
+                    await asyncio.sleep(0.2)
+                    # Type digits one-by-one; masked input auto-inserts '/'
+                    await dob_locator.press_sequentially(dob_digits, delay=50)
+                    logger.info(f"   ✅ Date of Birth: {dob_formatted}")
+                    dob_filled = True
+                except Exception as ex:
+                    logger.warning(f"   ⚠️ Found DOB field but could not fill it: {ex}")
+
             if not dob_filled:
                 logger.warning(f"   ⚠️ Could not find Date of Birth field")
     except Exception as e:
@@ -639,7 +749,7 @@ async def fill_patient_information(form_frame, patient_data, browser_manager, lo
                 # Type the new value
                 gender_value = str(gender).strip()
                 logger.info(f"      Typing Gender: '{gender_value}'")
-                await gender_input.type(gender_value, delay=100)
+                await gender_input.type(gender_value, delay=50)
                 await asyncio.sleep(0.8)
                 
                 # Special handling for "Male" - need to navigate past "Female" which contains "male"
@@ -661,7 +771,7 @@ async def fill_patient_information(form_frame, patient_data, browser_manager, lo
                         logger.info(f"   ✅ Gender: {gender_value} (selected from dropdown)")
                     except:
                         # Fallback: press Enter
-                        await form_frame.keyboard.press('Enter')
+                        await press_enter(form_frame)
                         logger.info(f"   ✅ Gender: {gender_value} (via Enter key)")
                 
                 await asyncio.sleep(0.5)
@@ -833,7 +943,7 @@ async def fill_patient_information(form_frame, patient_data, browser_manager, lo
                             logger.info(f"      Converted to full state name: '{state_value}'")
                         
                         logger.info(f"      Typing State: '{state_value}'")
-                        await state_input.type(state_value, delay=100)
+                        await state_input.type(state_value, delay=50)
                         await asyncio.sleep(0.8)
                         
                         # Try to select from dropdown
@@ -842,7 +952,7 @@ async def fill_patient_information(form_frame, patient_data, browser_manager, lo
                             logger.info(f"   ✅ State: {state_value} (selected from dropdown)")
                         except:
                             # Fallback: press Enter
-                            await form_frame.keyboard.press('Enter')
+                            await press_enter(form_frame)
                             logger.info(f"   ✅ State: {state_value} (via Enter key)")
                         state_filled = True
                         break
@@ -1077,7 +1187,7 @@ async def fill_subscriber_information(form_frame, patient_data, logger):
                         logger.info("      Clicked option: Y - Yes")
                     except:
                         # Try pressing Enter
-                        await form_frame.keyboard.press('Enter')
+                        await press_enter(form_frame)
                         logger.info("      Pressed Enter to select")
                     
                     await asyncio.sleep(0.3)
@@ -1174,11 +1284,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
             billing_name_input = await form_frame.query_selector('input[name="billingProvider.lastName"]')
             if billing_name_input:
                 await billing_name_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 await billing_name_input.click()
-                await asyncio.sleep(0.3)
                 await billing_name_input.fill(str(provider_last_name))
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Organization / Last Name: {provider_last_name}")
             else:
                 logger.warning(f"   ⚠️  Organization / Last Name field not found!")
@@ -1210,11 +1319,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
             billing_first_input = await form_frame.query_selector('input[name="billingProvider.firstName"]')
             if billing_first_input:
                 await billing_first_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 await billing_first_input.click()
-                await asyncio.sleep(0.3)
                 await billing_first_input.fill(str(provider_first_name))
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ First Name: {provider_first_name}")
             else:
                 logger.warning(f"   ⚠️  First Name field not found!")
@@ -1237,11 +1345,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
             npi_input = await form_frame.query_selector('input[name="billingProvider.npi"]')
             if npi_input:
                 await npi_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 await npi_input.click()
-                await asyncio.sleep(0.3)
                 await npi_input.fill(provider_npi_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ NPI: {provider_npi_str}")
             else:
                 logger.warning(f"   ⚠️  NPI field not found!")
@@ -1257,9 +1364,8 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
         ein_input = await form_frame.query_selector('input[name="billingProvider.taxId.ein"]')
         if ein_input:
             await ein_input.scroll_into_view_if_needed()
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             await ein_input.click()
-            await asyncio.sleep(0.3)
             await ein_input.fill(provider_ein)
             await asyncio.sleep(1.5)  # Extra delay after EIN to allow form to update
             logger.info(f"   ✅ EIN: {provider_ein}")
@@ -1275,11 +1381,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
         address_input = await form_frame.query_selector('input[name="billingProvider.addressLine1"]')
         if address_input:
             await address_input.scroll_into_view_if_needed()
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             await address_input.click()
-            await asyncio.sleep(0.3)
             await address_input.fill(provider_address)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             logger.info(f"   ✅ Address: {provider_address}")
         else:
             logger.warning(f"   ⚠️  Address field not found!")
@@ -1293,11 +1398,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
         city_input = await form_frame.query_selector('input[name="billingProvider.city"]')
         if city_input:
             await city_input.scroll_into_view_if_needed()
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             await city_input.click()
-            await asyncio.sleep(0.3)
             await city_input.fill(provider_city)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             logger.info(f"   ✅ City: {provider_city}")
         else:
             logger.warning(f"   ⚠️  City field not found!")
@@ -1320,7 +1424,7 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
                 await form_frame.click(f'[role="option"]:has-text("{provider_state}")', timeout=2000)
                 logger.info(f"   ✅ State: {provider_state}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ State: {provider_state} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  State field not found!")
@@ -1334,11 +1438,10 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
         zip_input = await form_frame.query_selector('input[name="billingProvider.zipCode"]')
         if zip_input:
             await zip_input.scroll_into_view_if_needed()
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             await zip_input.click()
-            await asyncio.sleep(0.3)
             await zip_input.fill(provider_zip)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
             logger.info(f"   ✅ Zip Code: {provider_zip}")
         else:
             logger.warning(f"   ⚠️  Zip Code field not found!")
@@ -1394,7 +1497,7 @@ async def fill_billing_provider_information(form_frame, patient_data, logger):
                     except:
                         # Try pressing Enter to confirm
                         logger.info(f"      No dropdown found, pressing Enter...")
-                        await form_frame.keyboard.press('Enter')
+                        await press_enter(form_frame)
                         await asyncio.sleep(0.5)
                         
                         # Verify if it was filled
@@ -1467,11 +1570,10 @@ async def fill_claim_information(form_frame, patient_data, logger):
             control_input = await form_frame.query_selector('input[name="claimInformation.controlNumber"]')
             if control_input:
                 await control_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 await control_input.click()
-                await asyncio.sleep(0.3)
                 await control_input.fill(control_number_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Patient Control Number: {control_number_str}")
             else:
                 logger.warning(f"   ⚠️  Patient Control Number field not found!")
@@ -1497,7 +1599,7 @@ async def fill_claim_information(form_frame, patient_data, logger):
                 await form_frame.click('[role="option"]:has-text("11 - Office")', timeout=2000)
                 logger.info(f"   ✅ Place of Service: {place_of_service}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Place of Service: {place_of_service} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  Place of Service field not found!")
@@ -1521,7 +1623,7 @@ async def fill_claim_information(form_frame, patient_data, logger):
                 await form_frame.click('[role="option"]:has-text("1 - Admit Through Discharge Claim")', timeout=2000)
                 logger.info(f"   ✅ Frequency Type: {frequency_type}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Frequency Type: {frequency_type} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  Frequency Type field not found!")
@@ -1545,7 +1647,7 @@ async def fill_claim_information(form_frame, patient_data, logger):
                 await form_frame.click('[role="option"]:has-text("A - Assigned")', timeout=2000)
                 logger.info(f"   ✅ Provider Accepts Assignment: {provider_assignment}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Provider Accepts Assignment: {provider_assignment} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  Provider Accepts Assignment field not found!")
@@ -1569,7 +1671,7 @@ async def fill_claim_information(form_frame, patient_data, logger):
                 await form_frame.click('[role="option"]:has-text("Y - Yes")', timeout=2000)
                 logger.info(f"   ✅ Release of Information: {release_info}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Release of Information: {release_info} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  Release of Information field not found!")
@@ -1593,7 +1695,7 @@ async def fill_claim_information(form_frame, patient_data, logger):
                 await form_frame.click('[role="option"]:has-text("Y - Yes")', timeout=2000)
                 logger.info(f"   ✅ Provider Signature on File: {signature_on_file}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Provider Signature on File: {signature_on_file} (via keyboard)")
         else:
             logger.warning(f"   ⚠️  Provider Signature on File field not found!")
@@ -1677,7 +1779,7 @@ async def fill_diagnosis_codes(form_frame, patient_data, logger):
                 await form_frame.click(f'[role="option"]:has-text("{code_value}")', timeout=2000)
                 logger.info(f"   ✅ Principal Diagnosis Code: {code_value}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Principal Diagnosis Code: {code_value} (via keyboard)")
             await asyncio.sleep(2)
         else:
@@ -1732,7 +1834,7 @@ async def fill_diagnosis_codes(form_frame, patient_data, logger):
                         await form_frame.click(f'[role="option"]:has-text("{code_value}")', timeout=2000)
                         logger.info(f"   ✅ {code_name}: {code_value}")
                     except:
-                        await form_frame.keyboard.press('Enter')
+                        await press_enter(form_frame)
                         logger.info(f"   ✅ {code_name}: {code_value} (via keyboard)")
                     await asyncio.sleep(2)
                 else:
@@ -1803,11 +1905,10 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
             service_from_input = await form_frame.query_selector('input[name="claimInformation.serviceLines.0.fromDate"]')
             if service_from_input:
                 await service_from_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.1)
                 await service_from_input.click()
-                await asyncio.sleep(0.3)
                 await service_from_input.fill(service_date_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Service From Date: {service_date_str}")
             else:
                 logger.warning("   ⚠️  Service From Date field not found")
@@ -1833,7 +1934,7 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
                 await form_frame.click('[role="option"]:has-text("11 - Office")', timeout=2000)
                 logger.info(f"   ✅ Place of Service: {place_of_service}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Place of Service: {place_of_service} (via keyboard)")
         else:
             logger.warning("   ⚠️  Place of Service field not found")
@@ -1864,7 +1965,7 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
                     logger.info(f"   ✅ Procedure Code: {procedure_code_str}")
                 except:
                     # Fallback to keyboard Enter
-                    await form_frame.keyboard.press('Enter')
+                    await press_enter(form_frame)
                     logger.info(f"   ✅ Procedure Code: {procedure_code_str} (via keyboard)")
                 await asyncio.sleep(0.5)
             else:
@@ -1886,11 +1987,10 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
             modifier_input = await form_frame.query_selector('input[name="claimInformation.serviceLines.0.modifierCode1"]')
             if modifier_input:
                 await modifier_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.1)
                 await modifier_input.click()
-                await asyncio.sleep(0.3)
                 await modifier_input.fill(modifier_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Modifier: {modifier_str}")
             else:
                 logger.warning("   ⚠️  Modifier field not found")
@@ -1919,7 +2019,7 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
                     await form_frame.click(f'[role="option"]:has-text("{code_value}")', timeout=2000)
                     logger.info(f"      ✅ Diagnosis Code Pointer {pointer_num}: {code_value}")
                 except:
-                    await form_frame.keyboard.press('Enter')
+                    await press_enter(form_frame)
                     logger.info(f"      ✅ Diagnosis Code Pointer {pointer_num}: {code_value} (via keyboard)")
                 await asyncio.sleep(1)  # Wait 1 second between each diagnosis pointer
             else:
@@ -1946,11 +2046,10 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
             charge_input = await form_frame.query_selector('input[name="claimInformation.serviceLines.0.amount"]')
             if charge_input:
                 await charge_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.1)
                 await charge_input.click()
-                await asyncio.sleep(0.3)
                 await charge_input.fill(charge_amount_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Charge Amount: {charge_amount_str}")
             else:
                 logger.warning("   ⚠️  Charge Amount field not found")
@@ -1976,11 +2075,10 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
             quantity_input = await form_frame.query_selector('input[name="claimInformation.serviceLines.0.quantity"]')
             if quantity_input:
                 await quantity_input.scroll_into_view_if_needed()
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.1)
                 await quantity_input.click()
-                await asyncio.sleep(0.3)
                 await quantity_input.fill(quantity_str)
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
                 logger.info(f"   ✅ Quantity: {quantity_str}")
             else:
                 logger.warning("   ⚠️  Quantity field not found")
@@ -2006,7 +2104,7 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
                 await form_frame.click('[role="option"]:has-text("UN - Unit")', timeout=2000)
                 logger.info(f"   ✅ Quantity Type: {quantity_type}")
             except:
-                await form_frame.keyboard.press('Enter')
+                await press_enter(form_frame)
                 logger.info(f"   ✅ Quantity Type: {quantity_type} (via keyboard)")
         else:
             logger.warning("   ⚠️  Quantity Type field not found")
@@ -2016,6 +2114,199 @@ async def fill_lines_section(form_frame, patient_data, num_codes, valid_codes, p
     logger.info("")
     logger.info("✅ LINES section completed!")
     await asyncio.sleep(1)
+
+
+async def click_continue_button(form_frame, logger):
+    """
+    Click the Continue button after completing the Lines section.
+    The button is: <button type="submit">Continue</button>
+    """
+    logger.info("🔘 Clicking Continue button...")
+
+    # Selectors in priority order — most specific first
+    continue_selectors = [
+        # type=submit + text is the most reliable (there is only one submit button visible)
+        'button[type="submit"]:has-text("Continue")',
+        # MUI primary contained button with matching text
+        'button.MuiButton-containedPrimary:has-text("Continue")',
+        # Generic fallback
+        'button:has-text("Continue")',
+    ]
+
+    for selector in continue_selectors:
+        try:
+            element = await form_frame.wait_for_selector(selector, timeout=5000, state='visible')
+            if element and await element.is_visible():
+                await element.scroll_into_view_if_needed()
+                await asyncio.sleep(0.3)
+                try:
+                    await element.click(timeout=15000)
+                except Exception as click_err:
+                    logger.warning(f"   Standard click failed ({click_err}), falling back to JS click...")
+                    await form_frame.evaluate('el => el.click()', element)
+                logger.info("✅ Continue button clicked")
+                await asyncio.sleep(2)
+                return
+        except Exception as e:
+            logger.debug(f"   Selector '{selector}' failed: {e}")
+            continue
+
+    logger.warning("⚠️  Could not find Continue button")
+
+
+async def click_submit_button(form_frame, logger):
+    """
+    Click the Submit button on the review/summary page.
+    The button is: <button type="button">Submit</button>  (MUI containedPrimary)
+    Note: type="button" not "submit" — unlike the Continue button.
+    """
+    logger.info("🔘 Clicking Submit button...")
+
+    # Wait for the review page to render — Submit replaces Continue in the DOM
+    # so we wait a little longer to ensure the page transition is complete.
+    await asyncio.sleep(2)
+
+    # Selectors in priority order
+    submit_selectors = [
+        # Most specific: MUI primary button with exact text, type=button (not submit)
+        'button[type="button"].MuiButton-containedPrimary:has-text("Submit")',
+        'button.MuiButton-containedPrimary:has-text("Submit")',
+        # Avoid accidentally matching "Back" or "Save as Template" buttons
+        'button:has-text("Submit")',
+    ]
+
+    for selector in submit_selectors:
+        try:
+            element = await form_frame.wait_for_selector(selector, timeout=8000, state='visible')
+            if element and await element.is_visible():
+                await element.scroll_into_view_if_needed()
+                await asyncio.sleep(0.3)
+                try:
+                    await element.click(timeout=15000)
+                except Exception as click_err:
+                    logger.warning(f"   Standard click failed ({click_err}), falling back to JS click...")
+                    await form_frame.evaluate('el => el.click()', element)
+                logger.info("✅ Submit button clicked — claim submitted!")
+                await asyncio.sleep(3)  # Wait for confirmation/response
+                return
+        except Exception as e:
+            logger.debug(f"   Selector '{selector}' failed: {e}")
+            continue
+
+    logger.warning("⚠️  Could not find Submit button")
+
+
+async def screenshot_and_new_claim(form_frame, browser_manager, patient_data, logger):
+    """
+    After a successful submission:
+    1. Take a screenshot of the confirmation/summary page saved as
+       data/output/screenshots/<FirstName>_<LastName>_<timestamp>.jpg
+    2. Update Status = 'Filed' in the Excel source file for this patient row.
+    3. Click the "New Claim" button to reset for the next patient.
+    """
+    from datetime import datetime
+    from pathlib import Path
+    import re
+
+    # --- Step 1: Screenshot ---
+    first = str(patient_data.get('First Name', 'Unknown')).strip()
+    last  = str(patient_data.get('Last Name',  'Patient')).strip()
+    # Sanitise name for use in a filename
+    safe_name = re.sub(r'[^\w\-]', '_', f"{first}_{last}")
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    # Include the original Excel row number so duplicate names stay distinguishable.
+    # patient_data.name is the 0-based index; +2 gives the Excel row (header = row 1).
+    excel_row_label = f"row{patient_data.name + 2}"
+    date_folder = datetime.now().strftime('%Y-%m-%d')
+    screenshot_dir = Path('data/output/screenshots') / date_folder
+    screenshot_dir.mkdir(parents=True, exist_ok=True)
+    screenshot_path = str(screenshot_dir / f"{safe_name}_{excel_row_label}_{timestamp}.jpg")
+
+    try:
+        page = await browser_manager.get_page()
+        await page.screenshot(path=screenshot_path, type='jpeg', quality=90, full_page=True)
+        logger.info(f"📸 Confirmation screenshot saved: {screenshot_path}")
+    except Exception as e:
+        logger.warning(f"⚠️  Could not take screenshot: {e}")
+
+    # --- Step 2: Update Status = 'Filed' and Filing Date in Excel ---
+    import openpyxl
+    from datetime import datetime as _dt
+    excel_path = 'data/input/Claim Data.xlsx'
+    # Retry loop so the user can close the file if it is open in Excel
+    while True:
+        try:
+            # patient_data.name is the original 0-based row index (index not reset)
+            original_row_idx = patient_data.name
+            excel_row = original_row_idx + 2  # +1 for 1-based, +1 for header row
+
+            wb = openpyxl.load_workbook(excel_path)
+            ws = wb.active
+
+            # Find or create the Status column
+            header_values = [cell.value for cell in ws[1]]
+            if 'Status' in header_values:
+                status_col = header_values.index('Status') + 1  # 1-based column number
+            else:
+                status_col = len(header_values) + 1
+                ws.cell(row=1, column=status_col, value='Status')
+                logger.info("📋 Created 'Status' column in Excel")
+
+            # Find or create the Filing Date column
+            header_values = [cell.value for cell in ws[1]]  # refresh after possible Status add
+            if 'Filing Date' in header_values:
+                filing_date_col = header_values.index('Filing Date') + 1
+            else:
+                filing_date_col = len(header_values) + 1
+                ws.cell(row=1, column=filing_date_col, value='Filing Date')
+                logger.info("📋 Created 'Filing Date' column in Excel")
+
+            ws.cell(row=excel_row, column=status_col, value='Filed')
+            ws.cell(row=excel_row, column=filing_date_col, value=_dt.now().strftime('%m/%d/%Y'))
+            wb.save(excel_path)
+            logger.info(f"📋 Excel Status updated to 'Filed' (Filing Date: {_dt.now().strftime('%m/%d/%Y')}) for {first} {last} (row {excel_row})")
+            break  # success — exit retry loop
+        except PermissionError:
+            sys.stdout.write(
+                f"\n⚠️  Cannot save '{excel_path}' — the file appears to be open in Excel.\n"
+                "   Please close the file, then press [Enter] to retry  |  Ctrl+C to abort\n> "
+            )
+            sys.stdout.flush()
+            try:
+                sys.stdin.readline()
+            except KeyboardInterrupt:
+                os._exit(1)
+        except Exception as e:
+            logger.warning(f"⚠️  Could not update Excel status: {e}")
+            break  # non-permission error — don't retry
+
+    # --- Step 3: Click New Claim ---
+    logger.info("🔘 Clicking New Claim button...")
+    new_claim_selectors = [
+        'button[type="button"].MuiButton-containedPrimary:has-text("New Claim")',
+        'button.MuiButton-containedPrimary:has-text("New Claim")',
+        'button:has-text("New Claim")',
+    ]
+
+    for selector in new_claim_selectors:
+        try:
+            element = await form_frame.wait_for_selector(selector, timeout=8000, state='visible')
+            if element and await element.is_visible():
+                await element.scroll_into_view_if_needed()
+                await asyncio.sleep(0.3)
+                try:
+                    await element.click(timeout=5000)
+                except Exception as click_err:
+                    logger.warning(f"   Standard click failed ({click_err}), falling back to JS click...")
+                    await form_frame.evaluate('el => el.click()', element)
+                logger.info("✅ New Claim button clicked — ready for next patient")
+                await asyncio.sleep(2)
+                return
+        except Exception as e:
+            logger.debug(f"   Selector '{selector}' failed: {e}")
+            continue
+
+    logger.warning("⚠️  Could not find New Claim button")
 
 
 def get_provider_full_name(payer_code):
@@ -2156,7 +2447,7 @@ async def run_claim_filing_automation():
     env = {
         'HEADLESS_MODE': os.getenv('HEADLESS_MODE', 'False'),
         'BROWSER_TYPE': os.getenv('BROWSER_TYPE', 'chromium'),
-        'SLOW_MO': os.getenv('SLOW_MO', '100'),
+        'SLOW_MO': os.getenv('SLOW_MO', '50'),
         'DEFAULT_TIMEOUT': os.getenv('DEFAULT_TIMEOUT', '30000'),
         'NAVIGATION_TIMEOUT': os.getenv('NAVIGATION_TIMEOUT', '60000'),
     }
@@ -2206,7 +2497,9 @@ async def run_claim_filing_automation():
                         logger.info(f"   Patient {len(pending_rows)}: {name} (Status: {status_display})")
                 
                 # Filter to only pending claims
-                claim_df = claim_df.iloc[pending_rows].reset_index(drop=True)
+                # Keep original index (do NOT reset) so patient_data.name gives the
+                # original 0-based row position, needed to write back to Excel.
+                claim_df = claim_df.iloc[pending_rows]
                 
                 logger.info("")
                 logger.info(f"   📊 Summary: {filed_count} filed (skipped), {len(claim_df)} to process")
@@ -2275,60 +2568,104 @@ async def run_claim_filing_automation():
                 insurance_provider = get_provider_full_name(payer_code)
                 logger.info(f"🏥 Insurance Provider: {insurance_provider} (from column value: {payer_code})")
                 
+                claim_start = time.perf_counter()
+                _timings = {}
+
                 # 3. Fill Insurance Company/Benefit Plan Information
+                _t = time.perf_counter()
                 await fill_insurance_selection(form_frame, insurance_provider, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Insurance Selection'] = time.perf_counter() - _t
+
                 # 4. Fill Patient Information
+                _t = time.perf_counter()
                 await fill_patient_information(form_frame, patient_data, browser_manager, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Patient Information'] = time.perf_counter() - _t
+
                 # 5. Fill Subscriber Information
+                _t = time.perf_counter()
                 await fill_subscriber_information(form_frame, patient_data, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Subscriber Information'] = time.perf_counter() - _t
+
                 # 6. Fill Billing Provider Information
+                _t = time.perf_counter()
                 await fill_billing_provider_information(form_frame, patient_data, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Billing Provider'] = time.perf_counter() - _t
+
                 # 7. Fill Claim Information
+                _t = time.perf_counter()
                 await fill_claim_information(form_frame, patient_data, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Claim Information'] = time.perf_counter() - _t
+
                 # 8. Fill Diagnosis Codes (returns data needed for Lines section)
+                _t = time.perf_counter()
                 num_codes, valid_codes = await fill_diagnosis_codes(form_frame, patient_data, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Diagnosis Codes'] = time.perf_counter() - _t
+
                 # 9. Fill Lines Section
+                _t = time.perf_counter()
                 await fill_lines_section(form_frame, patient_data, num_codes, valid_codes, insurance_provider, logger)
                 await asyncio.sleep(1)
-                
+                _timings['Lines Section'] = time.perf_counter() - _t
+
+                # 10. Click Continue
+                _t = time.perf_counter()
+                await click_continue_button(form_frame, logger)
+                await asyncio.sleep(1)
+                _timings['Continue Button'] = time.perf_counter() - _t
+
+                # 11a. Screenshot the review page BEFORE clicking Submit
+                try:
+                    from datetime import datetime
+                    import re as _re
+                    _first = str(patient_data.get('First Name', 'Unknown')).strip()
+                    _last  = str(patient_data.get('Last Name',  'Patient')).strip()
+                    _safe_name = _re.sub(r'[^\w\-]', '_', f"{_first}_{_last}")
+                    _ts    = datetime.now().strftime('%Y%m%d_%H%M%S')
+                    _excel_row_label = f"row{patient_data.name + 2}"
+                    _date_folder = datetime.now().strftime('%Y-%m-%d')
+                    _screenshot_dir = Path('data/output/screenshots') / _date_folder
+                    _screenshot_dir.mkdir(parents=True, exist_ok=True)
+                    _sc_path = str(_screenshot_dir / f"before_submit_{_safe_name}_{_excel_row_label}_{_ts}.jpg")
+                    _page = await browser_manager.get_page()
+                    await _page.screenshot(path=_sc_path, type='jpeg', quality=90, full_page=True)
+                    logger.info(f"📸 Pre-Submit screenshot saved: {_sc_path}")
+                except Exception as _e:
+                    logger.warning(f"⚠️  Could not take pre-Submit screenshot: {_e}")
+
+                # 11b. Click Submit on the review/summary page
+                _t = time.perf_counter()
+                await click_submit_button(form_frame, logger)
+                await asyncio.sleep(1)
+                _timings['Submit Button'] = time.perf_counter() - _t
+
+                # 12. Screenshot confirmation page + click New Claim
+                _t = time.perf_counter()
+                await screenshot_and_new_claim(form_frame, browser_manager, patient_data, logger)
+                await asyncio.sleep(1)
+                _timings['Screenshot + New Claim'] = time.perf_counter() - _t
+
+                claim_total = time.perf_counter() - claim_start
+
                 logger.info("")
                 logger.info("="*60)
                 logger.info(f"✅ PATIENT {patient_num}/{len(claim_df)} COMPLETED!")
+                logger.info(f"⏱️  Total time: {claim_total:.1f}s")
+                logger.info("-"*60)
+                logger.info("⏱️  Section breakdown:")
+                for _section, _secs in sorted(_timings.items(), key=lambda x: x[1], reverse=True):
+                    bar = '█' * int(_secs / claim_total * 20)
+                    logger.info(f"   {_section:<28} {_secs:5.1f}s  {bar}")
                 logger.info("="*60)
-                
-                # Ask user if they want to continue to next patient
+
                 if patient_idx < len(claim_df) - 1:  # Not the last patient
+                    logger.info(f"   ➡️  Moving to next patient: {claim_df.iloc[patient_idx + 1]['First Name']} {claim_df.iloc[patient_idx + 1]['Last Name']}")
                     logger.info("")
-                    logger.info("⏸️  Form filled for current patient")
-                    logger.info(f"   Next patient: {claim_df.iloc[patient_idx + 1]['First Name']} {claim_df.iloc[patient_idx + 1]['Last Name']}")
-                    logger.info("")
-                    
-                    # Wait for user input
-                    user_input = input("Continue to next patient? (Y/N): ").strip().upper()
-                    
-                    if user_input == 'Y':
-                        logger.info("")
-                        logger.info("✅ Continuing to next patient...")
-                        logger.info("")
-                        # TODO: Navigate to create new claim or refresh form
-                        # For now, just continue with next iteration
-                    else:
-                        logger.info("")
-                        logger.info("⏹️  Stopping automation as requested")
-                        logger.info(f"   Processed {patient_num} out of {len(claim_df)} patients")
-                        break
                 else:
                     logger.info("")
                     logger.info("🎉 ALL PATIENTS PROCESSED!")

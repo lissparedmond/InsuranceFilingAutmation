@@ -57,7 +57,7 @@ def load_env() -> Dict:
     return {
         'HEADLESS_MODE': os.getenv('HEADLESS_MODE', 'False'),
         'BROWSER_TYPE': os.getenv('BROWSER_TYPE', 'chromium'),
-        'SLOW_MO': os.getenv('SLOW_MO', '100'),
+        'SLOW_MO': os.getenv('SLOW_MO', '50'),
         'DEFAULT_TIMEOUT': os.getenv('DEFAULT_TIMEOUT', '30000'),
         'NAVIGATION_TIMEOUT': os.getenv('NAVIGATION_TIMEOUT', '60000'),
         'DATA_SOURCE': os.getenv('DATA_SOURCE', 'excel'),
